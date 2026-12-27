@@ -4,7 +4,7 @@ import {
   ListToolsRequestSchema,
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
-import { z, type ZodTypeAny } from "zod";
+import type { ZodTypeAny } from "zod";
 
 import { apiRequest } from "./api.js";
 import { signIn, signOut, whoami } from "./auth.js";
@@ -19,6 +19,8 @@ import {
   adminRefundSchema,
   adminUpdateSubscriptionSchema,
   agentHistorySchema,
+  campaignOrInputSchema,
+  cancelSubscriptionSchema,
   checkoutSchema,
   createCampaignSchema,
   emptySchema,
@@ -32,6 +34,8 @@ import {
 // ─────────────────────────────────────────────────────────────────────────
 // Tool registry
 // ─────────────────────────────────────────────────────────────────────────
+
+const VERSION = "0.3.0";
 
 interface ToolDef<S extends ZodTypeAny> {
   name: string;
@@ -69,12 +73,13 @@ const AD_INPUT_SCHEMA = {
     },
     creative: {
       type: "object",
-      required: ["headline", "description", "callToAction"],
+      required: ["copy"],
       properties: {
         headline: { type: "string" },
-        description: { type: "string" },
-        callToAction: { type: "string" },
-        hadImage: { type: "boolean" },
+        copy: { type: "string", description: "Primary ad text" },
+        cta: { type: "string", description: "Call to action, e.g. Shop Now, Learn More, Get Quote" },
+        format: { type: "string", description: "Single Image, Video, Carousel or Story" },
+        image: { type: "string", description: "Optional creative as a data URL" },
       },
     },
   },
@@ -83,11 +88,52 @@ const AD_INPUT_SCHEMA = {
 const PREDICT_CALL_SCHEMA: Tool["inputSchema"] = {
   type: "object",
   required: ["input"],
+  properties: { input: AD_INPUT_SCHEMA },
+};
+
+const CAMPAIGN_OR_INPUT_SCHEMA: Tool["inputSchema"] = {
+  type: "object",
   properties: {
+    campaignId: { type: "string", description: "Saved campaign id from list_campaigns" },
     input: AD_INPUT_SCHEMA,
-    campaignId: { type: "string" },
   },
 };
+
+interface Campaign {
+  id: string;
+  name?: string;
+  companyName?: string;
+  platform?: string;
+  objective?: string;
+  budget?: number | null;
+  duration?: number | null;
+  status?: string;
+  dateSubmitted?: string;
+  prediction?: Record<string, unknown>;
+  formData?: Record<string, unknown>;
+}
+
+const getCampaign = (id: string) =>
+  apiRequest<Campaign>(`/api/campaigns/${encodeURIComponent(id)}`);
+
+/** Headline numbers only. get_campaign returns the full report. */
+async function listCampaigns() {
+  const rows = await apiRequest<Campaign[]>("/api/campaigns");
+  const campaigns = rows.map(({ prediction, formData: _formData, ...c }) => ({
+    ...c,
+    overallScore: prediction?.overallScore ?? null,
+    predictedROAS: prediction?.predictedROAS ?? null,
+    predictedCTR: prediction?.predictedCTR ?? null,
+    predictedCPA: prediction?.predictedCPA ?? null,
+  }));
+  return { count: campaigns.length, campaigns };
+}
+
+/** The API ignores campaignId, so load the saved campaign and send it as the input. */
+async function runOnCampaign(endpoint: "agent" | "dco", args: { campaignId?: string; input?: unknown }) {
+  const input = args.campaignId ? await getCampaign(args.campaignId) : args.input;
+  return apiRequest("/api/predict", { method: "POST", body: { endpoint, input } });
+}
 
 const tools: Array<ToolDef<ZodTypeAny>> = [
   {
@@ -122,45 +168,34 @@ const tools: Array<ToolDef<ZodTypeAny>> = [
   {
     name: "predict_ad",
     description:
-      "Run the AdsIQ performance prediction on an ad concept. Proxies POST /api/predict with endpoint='predict'.",
+      "Score an ad with AdsIQ: overall score, predicted ROAS/CTR/CPA, strengths, weaknesses and an optimisation roadmap. Needs a plan with reports left. The result is not saved; pass it to create_campaign to keep it in the AdsIQ account.",
     inputSchema: PREDICT_CALL_SCHEMA,
     zod: predictCallSchema,
-    handler: async ({ input, campaignId }) =>
-      apiRequest("/api/predict", {
-        method: "POST",
-        body: { endpoint: "predict", input, campaignId },
-      }),
+    handler: async ({ input }) =>
+      apiRequest("/api/predict", { method: "POST", body: { endpoint: "predict", input } }),
   },
   {
     name: "run_agent",
     description:
-      "Run the AdsIQ Agentic Orchestrator on a campaign snapshot. Proxies POST /api/predict with endpoint='agent'.",
-    inputSchema: PREDICT_CALL_SCHEMA,
-    zod: predictCallSchema,
-    handler: async ({ input, campaignId }) =>
-      apiRequest("/api/predict", {
-        method: "POST",
-        body: { endpoint: "agent", input, campaignId },
-      }),
+      "Get AdsIQ's media-buying recommendations (pause, bid and budget changes) for a saved campaign or an ad. It does not change any live ad account.",
+    inputSchema: CAMPAIGN_OR_INPUT_SCHEMA,
+    zod: campaignOrInputSchema,
+    handler: async (args) => runOnCampaign("agent", args),
   },
   {
     name: "generate_dco",
     description:
-      "Generate Dynamic Creative Optimisation prompts. Proxies POST /api/predict with endpoint='dco'.",
-    inputSchema: PREDICT_CALL_SCHEMA,
-    zod: predictCallSchema,
-    handler: async ({ input, campaignId }) =>
-      apiRequest("/api/predict", {
-        method: "POST",
-        body: { endpoint: "dco", input, campaignId },
-      }),
+      "Generate three creative variations (image prompts) plus a creative audit for a saved campaign or an ad.",
+    inputSchema: CAMPAIGN_OR_INPUT_SCHEMA,
+    zod: campaignOrInputSchema,
+    handler: async (args) => runOnCampaign("dco", args),
   },
   {
     name: "list_campaigns",
-    description: "List campaigns the signed-in user owns. GET /api/campaigns.",
+    description: "List the signed-in user's saved campaigns, newest first, with their predicted scores. GET /api/campaigns.",
     inputSchema: EMPTY_SCHEMA,
     zod: emptySchema,
-    handler: async () => apiRequest("/api/campaigns"),
+    handler: async () => listCampaigns(),
   },
   {
     name: "get_campaign",
@@ -171,12 +206,12 @@ const tools: Array<ToolDef<ZodTypeAny>> = [
       properties: { id: { type: "string" } },
     },
     zod: getCampaignSchema,
-    handler: async ({ id }) => apiRequest(`/api/campaigns/${encodeURIComponent(id)}`),
+    handler: async ({ id }) => getCampaign(id),
   },
   {
     name: "create_campaign",
     description:
-      "Persist a new campaign with its prediction. POST /api/campaigns with body { formData, prediction }.",
+      "Save an ad and its prediction to the AdsIQ account. formData is the same object given to predict_ad and must include companyName; prediction is the result object predict_ad returned.",
     inputSchema: {
       type: "object",
       required: ["formData", "prediction"],
@@ -189,7 +224,7 @@ const tools: Array<ToolDef<ZodTypeAny>> = [
     handler: async ({ formData, prediction }) =>
       apiRequest("/api/campaigns", {
         method: "POST",
-        body: { formData, prediction },
+        body: { ...formData, prediction },
       }),
   },
   {
@@ -216,6 +251,7 @@ const tools: Array<ToolDef<ZodTypeAny>> = [
       type: "object",
       required: ["prompt_tokens", "completion_tokens", "model"],
       properties: {
+        endpoint: { type: "string", description: "What the tokens were used for" },
         campaignId: { type: "string" },
         prompt_tokens: { type: "integer", minimum: 0 },
         completion_tokens: { type: "integer", minimum: 0 },
@@ -223,8 +259,11 @@ const tools: Array<ToolDef<ZodTypeAny>> = [
       },
     },
     zod: logAiUsageSchema,
-    handler: async (args) =>
-      apiRequest("/api/log-ai-usage", { method: "POST", body: args }),
+    handler: async ({ campaignId, endpoint, ...usage }) =>
+      apiRequest("/api/log-ai-usage", {
+        method: "POST",
+        body: { ...usage, endpoint: endpoint ?? "mcp", campaign_id: campaignId },
+      }),
   },
   {
     name: "verify_subscription",
@@ -235,10 +274,16 @@ const tools: Array<ToolDef<ZodTypeAny>> = [
   },
   {
     name: "cancel_subscription",
-    description: "Cancel the signed-in user's subscription. POST /api/cancel-subscription.",
-    inputSchema: EMPTY_SCHEMA,
-    zod: emptySchema,
-    handler: async () => apiRequest("/api/cancel-subscription", { method: "POST", body: {} }),
+    description:
+      "Cancel one of the signed-in user's Stripe subscriptions. Ask the user to confirm first. POST /api/cancel-subscription.",
+    inputSchema: {
+      type: "object",
+      required: ["stripeSubscriptionId"],
+      properties: { stripeSubscriptionId: { type: "string", description: "Stripe id, starts with sub_" } },
+    },
+    zod: cancelSubscriptionSchema,
+    handler: async (args) =>
+      apiRequest("/api/cancel-subscription", { method: "POST", body: args }),
   },
   {
     name: "create_checkout_session",
@@ -460,6 +505,17 @@ const tools: Array<ToolDef<ZodTypeAny>> = [
   },
 ];
 
+/** Hints that let an AI app ask before running a tool that changes or removes something. */
+const READ_ONLY = new Set([
+  "whoami", "predict_ad", "run_agent", "generate_dco", "list_campaigns", "get_campaign",
+  "get_agent_history", "verify_subscription", "list_agencies", "admin_dashboard",
+  "admin_list_users", "admin_list_broadcasts", "admin_export",
+]);
+const DESTRUCTIVE = new Set([
+  "cancel_subscription", "admin_delete_user", "admin_grant_subscription",
+  "admin_update_subscription", "admin_cancel_subscription_record", "admin_refund", "admin_broadcast",
+]);
+
 const toolByName = new Map(tools.map((t) => [t.name, t] as const));
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -468,7 +524,7 @@ const toolByName = new Map(tools.map((t) => [t.name, t] as const));
 
 export function createServer(): Server {
   const server = new Server(
-    { name: "adsiq-mcp", version: "0.1.0" },
+    { name: "adsiq-mcp", version: VERSION },
     { capabilities: { tools: {} } },
   );
 
@@ -477,6 +533,7 @@ export function createServer(): Server {
       name: t.name,
       description: t.description,
       inputSchema: t.inputSchema,
+      annotations: { readOnlyHint: READ_ONLY.has(t.name), destructiveHint: DESTRUCTIVE.has(t.name) },
     })),
   }));
 

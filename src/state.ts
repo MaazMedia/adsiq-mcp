@@ -12,7 +12,11 @@ export const state: SessionState = {
 };
 
 export function config() {
-  const apiUrl = (process.env.ADSIQ_API_URL || "https://ads-iq.vercel.app").replace(/\/+$/, "");
+  // Use the www host: adsiq.com.au redirects to it, and fetch drops the
+  // Authorization header when a redirect changes host.
+  const apiUrl = (process.env.ADSIQ_API_URL || "https://www.adsiq.com.au")
+    .replace(/\/+$/, "")
+    .replace(/^https?:\/\/adsiq\.com\.au$/i, "https://www.adsiq.com.au");
   const supabaseUrl = process.env.ADSIQ_SUPABASE_URL;
   const supabaseAnonKey = process.env.ADSIQ_SUPABASE_ANON_KEY;
   if (!supabaseUrl || !supabaseAnonKey) {

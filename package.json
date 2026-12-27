@@ -1,6 +1,6 @@
 {
   "name": "@presciaiq/adsiq-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Model Context Protocol server for AdsIQ — predict, agent, DCO, campaigns and billing tools over MCP.",
   "type": "module",
   "bin": {
@@ -17,7 +17,8 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "prepublishOnly": "npm run build"
+    "prepare": "npm run build",
+    "test": "tsx --test test/*.test.ts"
   },
   "keywords": [
     "mcp",

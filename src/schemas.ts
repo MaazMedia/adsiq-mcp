@@ -1,19 +1,36 @@
 import { z } from "zod";
 
-/** Shared creative shape used by predict / agent / dco. */
-export const creativeSchema = z.object({
-  headline: z.string(),
-  description: z.string(),
-  callToAction: z.string(),
-  hadImage: z.boolean().optional(),
-});
+/**
+ * Creative shape used by predict / agent / dco. The AdsIQ API reads `copy`,
+ * `cta` and `format`. `description` and `callToAction` are the names this
+ * package used before 0.3.0; they are still accepted and mapped across.
+ */
+export const creativeSchema = z
+  .object({
+    headline: z.string().optional(),
+    copy: z.string().optional(),
+    cta: z.string().optional(),
+    format: z.string().optional(),
+    image: z.string().optional(),
+    description: z.string().optional(),
+    callToAction: z.string().optional(),
+  })
+  .transform(({ description, callToAction, ...rest }) => ({
+    ...rest,
+    headline: rest.headline ?? "",
+    copy: rest.copy ?? description ?? "",
+    cta: rest.cta ?? callToAction ?? "",
+    format: rest.format ?? "Single Image",
+  }))
+  .refine((c) => c.copy.trim().length > 0, { message: "creative.copy (the ad text) is required" });
 
 export const audienceSchema = z
   .object({
-    ageRange: z.string().optional(),
-    gender: z.string().optional(),
-    location: z.string().optional(),
-    interests: z.array(z.string()).optional(),
+    // The API puts these straight into the prompt, so a missing one would read "undefined"
+    ageRange: z.string().default("18-65"),
+    gender: z.string().default("All"),
+    location: z.string().default(""),
+    interests: z.array(z.string()).default([]),
   })
   .passthrough();
 
@@ -38,10 +55,12 @@ export const signInSchema = z.object({
 
 export const emptySchema = z.object({}).strict();
 
-export const predictCallSchema = z.object({
-  input: adInputSchema,
-  campaignId: z.string().optional(),
-});
+export const predictCallSchema = z.object({ input: adInputSchema });
+
+/** agent and dco work from a saved campaign or from a new ad description. */
+export const campaignOrInputSchema = z
+  .object({ campaignId: z.string().optional(), input: adInputSchema.optional() })
+  .refine((v) => v.campaignId || v.input, { message: "campaignId or input required" });
 
 export const getCampaignSchema = z.object({ id: z.string() });
 
@@ -55,7 +74,10 @@ export const agentHistorySchema = z.object({
   limit: z.number().int().positive().max(500).optional(),
 });
 
+export const cancelSubscriptionSchema = z.object({ stripeSubscriptionId: z.string().min(1) });
+
 export const logAiUsageSchema = z.object({
+  endpoint: z.string().optional(),
   campaignId: z.string().optional(),
   prompt_tokens: z.number().int().nonnegative(),
   completion_tokens: z.number().int().nonnegative(),
